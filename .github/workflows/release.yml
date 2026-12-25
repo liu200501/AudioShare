@@ -1,67 +1,88 @@
-name: Deploy static content to Pages
+name: Release
 
 on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to build and release (e.g. v1.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
 
 jobs:
-  deploy:
+  release:
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           submodules: recursive
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v1
 
-      - name: Setup Pages
-        uses: actions/setup-node@v3
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
           node-version: 20
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
           cache: gradle
 
-      - name: Build
+      - name: Build musiche web
+        shell: pwsh
         run: |
-          powershell
-          cd musiche/web
-          yarn
+          Set-Location musiche/web
+          yarn install --frozen-lockfile
           yarn build
-          cd ..\..
-          copy musiche\web\dist android\app\src\main\assets -Recurse
-          cd windows
-          echo "<Weavers><Costura/></Weavers>" > FodyWeavers.xml
-          msbuild AudioShare.sln -t:"Restore;Build" /p:Configuration=Release /p:Platform="Any CPU"
-          msbuild AudioShare.sln -t:"Restore;Build;Publish" /p:Configuration=Release /p:Platform="Any CPU" /p:PublishProfile="Properties\PublishProfiles\net6.0.pubxml" /p:TargetFramework=net6.0-windows10.0.17763.0
-          cd ../android
-          .\gradlew.bat build
-          cd ..
-          copy windows\bin\Release\net462\AudioShare.exe AudioShare.exe
-          copy android\app\build\outputs\apk\release\app-release.apk AudioShare.apk
-          copy windows\bin\Publish\net6.0-windows\AudioShare.exe AudioShare.net6.exe
-          $prevErrorActionPreference = $ErrorActionPreference
-          $ErrorActionPreference = "SilentlyContinue"
-          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile platform-tools.zip
-          Expand-Archive -Path .\platform-tools.zip -DestinationPath .
-          copy .\platform-tools\adb.exe adb.exe
-          copy .\platform-tools\AdbWinApi.dll AdbWinApi.dll
-          copy .\platform-tools\AdbWinUsbApi.dll AdbWinUsbApi.dll
-          $ErrorActionPreference = $prevErrorActionPreference
+          Set-Location ../..
+          Copy-Item -Path musiche/web/dist -Destination android/app/src/main/assets -Recurse -Force
+
+      - name: Build Windows
+        shell: pwsh
+        run: |
+          Set-Location windows
+          '<Weavers><Costura/></Weavers>' | Out-File -FilePath FodyWeavers.xml -Encoding utf8
+          msbuild AudioShare.sln -t:Restore,Build -p:Configuration=Release -p:Platform="Any CPU"
+          msbuild AudioShare.sln -t:Restore,Build,Publish -p:Configuration=Release -p:Platform="Any CPU" -p:PublishProfile=Properties\PublishProfiles\net6.0.pubxml -p:TargetFramework=net6.0-windows10.0.17763.0
+          Set-Location ..
+          Copy-Item windows/bin/Release/net462/AudioShare.exe AudioShare.exe -Force
+          Copy-Item windows/bin/Publish/net6.0-windows/AudioShare.exe AudioShare.net6.exe -Force
+
+      - name: Build Android
+        shell: pwsh
+        run: |
+          Set-Location android
+          .\gradlew.bat assembleRelease --no-daemon --stacktrace
+          Set-Location ..
+          Copy-Item android/app/build/outputs/apk/release/app-release.apk AudioShare.apk -Force
+
+      - name: Download adb
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip' -OutFile platform-tools.zip
+          Expand-Archive -Path ./platform-tools.zip -DestinationPath .
+          Copy-Item ./platform-tools/adb.exe adb.exe -Force
+          Copy-Item ./platform-tools/AdbWinApi.dll AdbWinApi.dll -Force
+          Copy-Item ./platform-tools/AdbWinUsbApi.dll AdbWinUsbApi.dll -Force
+          $ErrorActionPreference = 'Stop'
 
       - name: Release
-        uses: softprops/action-gh-release@v1
-        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: ${{ github.event.inputs.tag || github.ref_name }}
           fail_on_unmatched_files: false
           files: |
             AudioShare.apk
