@@ -79,6 +79,19 @@ jobs:
           Copy-Item ./platform-tools/AdbWinUsbApi.dll AdbWinUsbApi.dll -Force
           $ErrorActionPreference = 'Stop'
 
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $tag = '${{ github.event.inputs.tag || github.ref_name }}'
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item AudioShare.apk dist/ -Force
+          Copy-Item AudioShare.exe dist/ -Force
+          Copy-Item AudioShare.net6.exe dist/ -Force
+          Copy-Item adb.exe dist/ -Force
+          Copy-Item AdbWinApi.dll dist/ -Force
+          Copy-Item AdbWinUsbApi.dll dist/ -Force
+          Compress-Archive -Path dist/* -DestinationPath "AudioShare-$tag.zip" -Force
+
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
@@ -86,6 +99,7 @@ jobs:
           name: ${{ github.event.inputs.tag || github.ref_name }}
           fail_on_unmatched_files: false
           files: |
+            AudioShare-${{ github.event.inputs.tag || github.ref_name }}.zip
             AudioShare.apk
             AudioShare.exe
             AudioShare.net6.exe
