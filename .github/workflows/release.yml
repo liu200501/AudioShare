@@ -44,7 +44,8 @@ jobs:
         run: |
           Set-Location musiche/web
           yarn install --frozen-lockfile
-          yarn build
+          yarn build || yarn vite build
+          if (-not (Test-Path dist)) { throw 'musiche web dist not found' }
           Set-Location ../..
           Copy-Item -Path musiche/web/dist -Destination android/app/src/main/assets -Recurse -Force
 
