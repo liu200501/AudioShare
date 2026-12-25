@@ -14,8 +14,10 @@ import java.util.concurrent.locks.LockSupport;
 
 public class AudioMixer {
     private static final String TAG = "AudioShareMixer";
-    private static final int CHUNK_MS = 20;
-    private static final int RING_CHUNKS = 4;
+    private static final int CHUNK_MS = 10;
+    private static final int RING_CHUNKS = 8;
+    private static final int PREROLL_CHUNKS = 2;
+    private static final int UNDERRUN_TOLERANCE = 1;
 
     public interface OnActiveChangedListener {
         void onActiveChanged(boolean active);
@@ -66,6 +68,12 @@ public class AudioMixer {
     private int mOutputChannelMask = 0;
     private OnActiveChangedListener mActiveListener;
     private volatile int mTotalLevel = 0;
+    private int mUnderrunCount = 0;
+    private int mOverrunCount = 0;
+    private boolean mPrerolled = false;
+    private int mUnderrunRun = 0;
+    private final byte[] mLastChunk = new byte[8192];
+    private int mLastChunkLength = 0;
 
     public void setOnActiveChangedListener(OnActiveChangedListener listener) {
         mActiveListener = listener;
@@ -257,6 +265,7 @@ public class AudioMixer {
                 }
                 client.readyFrames += toWrite;
                 if (toWrite < frames) {
+                    mOverrunCount++;
                     Log.w(TAG, "client ring overflow, drop " + (frames - toWrite) + " frames");
                 }
             }
@@ -309,7 +318,7 @@ public class AudioMixer {
                     mixChannels = (channelMask == AudioFormat.CHANNEL_IN_MONO || channelMask == AudioFormat.CHANNEL_OUT_MONO) ? 1 : 2;
                     mixFrames = (int) ((long) sampleRate * CHUNK_MS / 1000);
                     if (mixFrames <= 0) mixFrames = 1;
-                    int bufferSize = mixFrames * mixChannels * 2 * 2;
+                    int bufferSize = mixFrames * mixChannels * 2 * 4;
                     track = createAudioTrack(sampleRate, channelMask, bufferSize);
                     if (track == null) {
                         Log.e(TAG, "create AudioTrack failed");
@@ -318,30 +327,67 @@ public class AudioMixer {
                     track.play();
                     mixBuffer = new byte[mixFrames * mixChannels * 2];
                     if (accum.length < mixFrames * mixChannels) accum = new int[mixFrames * mixChannels];
+                    mPrerolled = false;
+                    mUnderrunRun = 0;
+                    nextTick = System.nanoTime();
+                }
+                if (!mPrerolled) {
+                    if (bufferedFrames(mixFrames) < mixFrames * PREROLL_CHUNKS) {
+                        LockSupport.parkNanos(2_000_000L);
+                        continue;
+                    }
+                    mPrerolled = true;
                     nextTick = System.nanoTime();
                 }
                 int totalSamples = mixFrames * mixChannels;
                 Arrays.fill(accum, 0, totalSamples, 0);
                 int activeCount = 0;
+                boolean underrun = false;
                 synchronized (mClientLock) {
                     for (Client client : mClients) {
                         if (!client.active) continue;
                         activeCount++;
-                        mixClient(client, accum, mixFrames, mixChannels);
+                        int got = mixClient(client, accum, mixFrames, mixChannels);
+                        if (got == 0) {
+                            underrun = true;
+                        }
                     }
                 }
-                int peak = 0;
-                for (int i = 0; i < totalSamples; i++) {
-                    int value = accum[i];
-                    if (value > 32767) value = 32767;
-                    else if (value < -32768) value = -32768;
-                    int abs = value < 0 ? -value : value;
-                    if (abs > peak) peak = abs;
-                    mixBuffer[i * 2] = (byte) (value & 0xFF);
-                    mixBuffer[i * 2 + 1] = (byte) ((value >> 8) & 0xFF);
+                int bytes = totalSamples * 2;
+                if (underrun) {
+                    mUnderrunRun++;
+                    if (mUnderrunRun <= UNDERRUN_TOLERANCE) {
+                        if (mLastChunkLength == bytes) {
+                            System.arraycopy(mLastChunk, 0, mixBuffer, 0, bytes);
+                        } else {
+                            Arrays.fill(mixBuffer, 0, bytes, (byte) 0);
+                        }
+                    } else {
+                        mUnderrunCount++;
+                        Arrays.fill(mixBuffer, 0, bytes, (byte) 0);
+                        if (mUnderrunRun > 20) {
+                            mPrerolled = false;
+                            mUnderrunRun = 0;
+                        }
+                    }
+                } else {
+                    mUnderrunRun = 0;
+                    int peak = 0;
+                    for (int i = 0; i < totalSamples; i++) {
+                        int value = accum[i];
+                        if (value > 32767) value = 32767;
+                        else if (value < -32768) value = -32768;
+                        int abs = value < 0 ? -value : value;
+                        if (abs > peak) peak = abs;
+                        mixBuffer[i * 2] = (byte) (value & 0xFF);
+                        mixBuffer[i * 2 + 1] = (byte) ((value >> 8) & 0xFF);
+                    }
+                    mTotalLevel = activeCount > 0 ? peak * 100 / 32768 : 0;
+                    if (bytes == mLastChunkLength) {
+                        System.arraycopy(mixBuffer, 0, mLastChunk, 0, bytes);
+                    }
                 }
-                mTotalLevel = activeCount > 0 ? peak * 100 / 32768 : 0;
-                track.write(mixBuffer, 0, totalSamples * 2);
+                track.write(mixBuffer, 0, bytes);
                 nextTick += 10_000_000L;
                 long wait = nextTick - System.nanoTime();
                 if (wait > 0) {
@@ -351,7 +397,7 @@ public class AudioMixer {
                 }
                 if (System.nanoTime() >= nextStats) {
                     nextStats = System.nanoTime() + 5_000_000_000L;
-                    Log.i(TAG, "mix stats: clients=" + activeCount + " peak=" + mTotalLevel);
+                    Log.i(TAG, "mix stats: clients=" + activeCount + " peak=" + mTotalLevel + " underrun=" + mUnderrunCount + " overrun=" + mOverrunCount + " run=" + mUnderrunRun + " buf=" + bufferedFrames(mixFrames));
                 }
             }
         } catch (Exception e) {
@@ -368,7 +414,20 @@ public class AudioMixer {
         }
     }
 
-    private void mixClient(Client client, int[] accum, int mixFrames, int mixChannels) {
+    private int bufferedFrames(int mixFrames) {
+        int min = Integer.MAX_VALUE;
+        synchronized (mClientLock) {
+            for (Client client : mClients) {
+                if (!client.active) continue;
+                synchronized (client.writeLock) {
+                    if (client.readyFrames < min) min = client.readyFrames;
+                }
+            }
+        }
+        return min == Integer.MAX_VALUE ? mixFrames * PREROLL_CHUNKS : min;
+    }
+
+    private int mixClient(Client client, int[] accum, int mixFrames, int mixChannels) {
         int outFrames = mixFrames;
         if (client.sampleRate != mOutputSampleRate) {
             outFrames = (int) Math.round((double) mixFrames * client.sampleRate / mOutputSampleRate);
@@ -377,7 +436,7 @@ public class AudioMixer {
         int takeFrames;
         synchronized (client.writeLock) {
             takeFrames = Math.min(client.readyFrames, outFrames);
-            if (takeFrames <= 0) return;
+            if (takeFrames <= 0) return 0;
             int firstPart = Math.min(takeFrames, ringFrames - client.readIndex);
             int firstBytes = firstPart * client.frameBytes;
             System.arraycopy(client.ring, client.readIndex * client.frameBytes, client.raw, 0, firstBytes);
@@ -422,6 +481,7 @@ public class AudioMixer {
                 accum[dstBase + 1] += samples[srcBase + 1];
             }
         }
+        return takeFrames;
     }
 
     private android.media.AudioTrack createAudioTrack(int sampleRate, int channelMask, int bufferSizeInBytes) {
