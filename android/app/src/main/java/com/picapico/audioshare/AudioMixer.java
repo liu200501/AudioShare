@@ -10,14 +10,12 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.locks.LockSupport;
 
 public class AudioMixer {
     private static final String TAG = "AudioShareMixer";
-    private static final int CHUNK_MS = 10;
-    private static final int RING_CHUNKS = 8;
-    private static final int PREROLL_CHUNKS = 2;
-    private static final int UNDERRUN_TOLERANCE = 1;
+    private static final int CHUNK_MS = 20;
+    private static final int RING_CHUNKS = 16;
+    private static final int PREROLL_CHUNKS = 4;
 
     public interface OnActiveChangedListener {
         void onActiveChanged(boolean active);
@@ -42,6 +40,8 @@ public class AudioMixer {
         volatile boolean active = true;
         int[] samples;
         byte[] raw;
+        int[] lastFrame;
+        boolean hasLastFrame = false;
 
         Client(Closeable socket, InputStream input, OutputStream output, int sampleRate, int channelMask) {
             this.socket = socket;
@@ -56,6 +56,7 @@ public class AudioMixer {
             this.ring = new byte[this.framesPerChunk * RING_CHUNKS * frameBytes];
             this.raw = new byte[this.framesPerChunk * frameBytes];
             this.samples = new int[this.framesPerChunk * channels];
+            this.lastFrame = new int[channels];
         }
     }
 
@@ -71,9 +72,6 @@ public class AudioMixer {
     private int mUnderrunCount = 0;
     private int mOverrunCount = 0;
     private boolean mPrerolled = false;
-    private int mUnderrunRun = 0;
-    private final byte[] mLastChunk = new byte[8192];
-    private int mLastChunkLength = 0;
 
     public void setOnActiveChangedListener(OnActiveChangedListener listener) {
         mActiveListener = listener;
@@ -246,7 +244,7 @@ public class AudioMixer {
                     client.writeIndex = (client.writeIndex + 1) % ringFrames;
                     client.readyFrames++;
                 } else {
-                    Log.w(TAG, "client ring overflow, drop 1 frame");
+                    mOverrunCount++;
                 }
             }
             client.partialLength = 0;
@@ -266,7 +264,6 @@ public class AudioMixer {
                 client.readyFrames += toWrite;
                 if (toWrite < frames) {
                     mOverrunCount++;
-                    Log.w(TAG, "client ring overflow, drop " + (frames - toWrite) + " frames");
                 }
             }
             offset += bytes;
@@ -284,7 +281,6 @@ public class AudioMixer {
         int mixFrames = 0;
         int mixChannels = 2;
         int[] accum = new int[8192];
-        long nextTick = System.nanoTime();
         long nextStats = System.nanoTime() + 5_000_000_000L;
         try {
             while (mRunning) {
@@ -300,8 +296,7 @@ public class AudioMixer {
                     }
                 }
                 if (sampleRate == 0) {
-                    LockSupport.parkNanos(5_000_000L);
-                    nextTick = System.nanoTime();
+                    sleepMillis(5);
                     continue;
                 }
                 if (track == null || sampleRate != mOutputSampleRate || channelMask != mOutputChannelMask) {
@@ -328,76 +323,47 @@ public class AudioMixer {
                     mixBuffer = new byte[mixFrames * mixChannels * 2];
                     if (accum.length < mixFrames * mixChannels) accum = new int[mixFrames * mixChannels];
                     mPrerolled = false;
-                    mUnderrunRun = 0;
-                    nextTick = System.nanoTime();
                 }
                 if (!mPrerolled) {
-                    if (bufferedFrames(mixFrames) < mixFrames * PREROLL_CHUNKS) {
-                        LockSupport.parkNanos(2_000_000L);
+                    if (bufferedFrames() < mixFrames * PREROLL_CHUNKS) {
+                        sleepMillis(2);
                         continue;
                     }
                     mPrerolled = true;
-                    nextTick = System.nanoTime();
                 }
                 int totalSamples = mixFrames * mixChannels;
                 Arrays.fill(accum, 0, totalSamples, 0);
                 int activeCount = 0;
-                boolean underrun = false;
+                boolean anyUnderrun = false;
                 synchronized (mClientLock) {
                     for (Client client : mClients) {
                         if (!client.active) continue;
                         activeCount++;
-                        int got = mixClient(client, accum, mixFrames, mixChannels);
-                        if (got == 0) {
-                            underrun = true;
+                        if (!mixClient(client, accum, mixFrames, mixChannels)) {
+                            anyUnderrun = true;
                         }
                     }
                 }
-                int bytes = totalSamples * 2;
-                if (underrun) {
-                    mUnderrunRun++;
-                    if (mUnderrunRun <= UNDERRUN_TOLERANCE) {
-                        if (mLastChunkLength == bytes) {
-                            System.arraycopy(mLastChunk, 0, mixBuffer, 0, bytes);
-                        } else {
-                            Arrays.fill(mixBuffer, 0, bytes, (byte) 0);
-                        }
-                    } else {
-                        mUnderrunCount++;
-                        Arrays.fill(mixBuffer, 0, bytes, (byte) 0);
-                        if (mUnderrunRun > 20) {
-                            mPrerolled = false;
-                            mUnderrunRun = 0;
-                        }
-                    }
-                } else {
-                    mUnderrunRun = 0;
-                    int peak = 0;
-                    for (int i = 0; i < totalSamples; i++) {
-                        int value = accum[i];
-                        if (value > 32767) value = 32767;
-                        else if (value < -32768) value = -32768;
-                        int abs = value < 0 ? -value : value;
-                        if (abs > peak) peak = abs;
-                        mixBuffer[i * 2] = (byte) (value & 0xFF);
-                        mixBuffer[i * 2 + 1] = (byte) ((value >> 8) & 0xFF);
-                    }
-                    mTotalLevel = activeCount > 0 ? peak * 100 / 32768 : 0;
-                    if (bytes == mLastChunkLength) {
-                        System.arraycopy(mixBuffer, 0, mLastChunk, 0, bytes);
-                    }
+                if (anyUnderrun) {
+                    mUnderrunCount++;
                 }
-                track.write(mixBuffer, 0, bytes);
-                nextTick += 10_000_000L;
-                long wait = nextTick - System.nanoTime();
-                if (wait > 0) {
-                    LockSupport.parkNanos(wait);
-                } else if (wait < -200_000_000L) {
-                    nextTick = System.nanoTime();
+                int peak = 0;
+                for (int i = 0; i < totalSamples; i++) {
+                    int value = accum[i];
+                    if (value > 32767) value = 32767;
+                    else if (value < -32768) value = -32768;
+                    int abs = value < 0 ? -value : value;
+                    if (abs > peak) peak = abs;
+                    mixBuffer[i * 2] = (byte) (value & 0xFF);
+                    mixBuffer[i * 2 + 1] = (byte) ((value >> 8) & 0xFF);
                 }
+                mTotalLevel = activeCount > 0 ? peak * 100 / 32768 : 0;
+                track.write(mixBuffer, 0, totalSamples * 2);
                 if (System.nanoTime() >= nextStats) {
                     nextStats = System.nanoTime() + 5_000_000_000L;
-                    Log.i(TAG, "mix stats: clients=" + activeCount + " peak=" + mTotalLevel + " underrun=" + mUnderrunCount + " overrun=" + mOverrunCount + " run=" + mUnderrunRun + " buf=" + bufferedFrames(mixFrames));
+                    Log.i(TAG, "mix stats: clients=" + activeCount + " peak=" + mTotalLevel
+                            + " underrun=" + mUnderrunCount + " overrun=" + mOverrunCount
+                            + " buf=" + bufferedFrames());
                 }
             }
         } catch (Exception e) {
@@ -414,7 +380,15 @@ public class AudioMixer {
         }
     }
 
-    private int bufferedFrames(int mixFrames) {
+    private void sleepMillis(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private int bufferedFrames() {
         int min = Integer.MAX_VALUE;
         synchronized (mClientLock) {
             for (Client client : mClients) {
@@ -424,10 +398,10 @@ public class AudioMixer {
                 }
             }
         }
-        return min == Integer.MAX_VALUE ? mixFrames * PREROLL_CHUNKS : min;
+        return min == Integer.MAX_VALUE ? 0 : min;
     }
 
-    private int mixClient(Client client, int[] accum, int mixFrames, int mixChannels) {
+    private boolean mixClient(Client client, int[] accum, int mixFrames, int mixChannels) {
         int outFrames = mixFrames;
         if (client.sampleRate != mOutputSampleRate) {
             outFrames = (int) Math.round((double) mixFrames * client.sampleRate / mOutputSampleRate);
@@ -436,52 +410,83 @@ public class AudioMixer {
         int takeFrames;
         synchronized (client.writeLock) {
             takeFrames = Math.min(client.readyFrames, outFrames);
-            if (takeFrames <= 0) return 0;
-            int firstPart = Math.min(takeFrames, ringFrames - client.readIndex);
-            int firstBytes = firstPart * client.frameBytes;
-            System.arraycopy(client.ring, client.readIndex * client.frameBytes, client.raw, 0, firstBytes);
-            if (firstPart < takeFrames) {
-                int secondBytes = (takeFrames - firstPart) * client.frameBytes;
-                System.arraycopy(client.ring, 0, client.raw, firstBytes, secondBytes);
-            }
-            client.readIndex = (client.readIndex + takeFrames) % ringFrames;
-            client.readyFrames -= takeFrames;
-        }
-        int sampleCount = takeFrames * client.channels;
-        if (client.samples.length < sampleCount) {
-            client.samples = new int[sampleCount];
-        }
-        byte[] raw = client.raw;
-        int[] samples = client.samples;
-        for (int i = 0; i < sampleCount; i++) {
-            int lo = raw[i * 2] & 0xFF;
-            int hi = raw[i * 2 + 1];
-            samples[i] = (short) ((hi << 8) | lo);
-        }
-        for (int f = 0; f < mixFrames; f++) {
-            int srcFrame;
-            if (takeFrames == mixFrames) {
-                srcFrame = f;
-            } else {
-                srcFrame = (int) ((long) f * takeFrames / mixFrames);
-                if (srcFrame >= takeFrames) srcFrame = takeFrames - 1;
-            }
-            int srcBase = srcFrame * client.channels;
-            int dstBase = f * mixChannels;
-            if (mixChannels == 1) {
-                int sum = 0;
-                for (int c = 0; c < client.channels; c++) sum += samples[srcBase + c];
-                accum[dstBase] += sum / client.channels;
-            } else if (client.channels == 1) {
-                int value = samples[srcBase];
-                accum[dstBase] += value;
-                accum[dstBase + 1] += value;
-            } else {
-                accum[dstBase] += samples[srcBase];
-                accum[dstBase + 1] += samples[srcBase + 1];
+            if (takeFrames > 0) {
+                int firstPart = Math.min(takeFrames, ringFrames - client.readIndex);
+                int firstBytes = firstPart * client.frameBytes;
+                System.arraycopy(client.ring, client.readIndex * client.frameBytes, client.raw, 0, firstBytes);
+                if (firstPart < takeFrames) {
+                    int secondBytes = (takeFrames - firstPart) * client.frameBytes;
+                    System.arraycopy(client.ring, 0, client.raw, firstBytes, secondBytes);
+                }
+                client.readIndex = (client.readIndex + takeFrames) % ringFrames;
+                client.readyFrames -= takeFrames;
             }
         }
-        return takeFrames;
+        boolean underrun = takeFrames < outFrames;
+        if (takeFrames > 0) {
+            int sampleCount = takeFrames * client.channels;
+            if (client.samples.length < sampleCount) {
+                client.samples = new int[sampleCount];
+            }
+            byte[] raw = client.raw;
+            int[] samples = client.samples;
+            for (int i = 0; i < sampleCount; i++) {
+                int lo = raw[i * 2] & 0xFF;
+                int hi = raw[i * 2 + 1];
+                samples[i] = (short) ((hi << 8) | lo);
+            }
+            int lastSrcFrame = takeFrames - 1;
+            for (int f = 0; f < outFrames; f++) {
+                int srcFrame;
+                if (takeFrames == outFrames) {
+                    srcFrame = f;
+                } else {
+                    srcFrame = (int) ((long) f * takeFrames / outFrames);
+                    if (srcFrame >= takeFrames) srcFrame = takeFrames - 1;
+                }
+                lastSrcFrame = srcFrame;
+                int srcBase = srcFrame * client.channels;
+                int dstBase = (int) ((long) f * mixFrames / outFrames) * mixChannels;
+                if (dstBase + mixChannels > mixFrames * mixChannels) break;
+                if (mixChannels == 1) {
+                    int sum = 0;
+                    for (int c = 0; c < client.channels; c++) sum += samples[srcBase + c];
+                    accum[dstBase] += sum / client.channels;
+                } else if (client.channels == 1) {
+                    int value = samples[srcBase];
+                    accum[dstBase] += value;
+                    accum[dstBase + 1] += value;
+                } else {
+                    accum[dstBase] += samples[srcBase];
+                    accum[dstBase + 1] += samples[srcBase + 1];
+                }
+            }
+            int lastBase = lastSrcFrame * client.channels;
+            for (int c = 0; c < client.channels; c++) {
+                client.lastFrame[c] = samples[lastBase + c];
+            }
+            client.hasLastFrame = true;
+        }
+        if (underrun) {
+            int startFrame = outFrames < mixFrames ? outFrames : mixFrames;
+            for (int f = startFrame; f < mixFrames; f++) {
+                if (!client.hasLastFrame) break;
+                int dstBase = f * mixChannels;
+                if (mixChannels == 1) {
+                    int sum = 0;
+                    for (int c = 0; c < client.channels; c++) sum += client.lastFrame[c];
+                    accum[dstBase] += sum / client.channels;
+                } else if (client.channels == 1) {
+                    int value = client.lastFrame[0];
+                    accum[dstBase] += value;
+                    accum[dstBase + 1] += value;
+                } else {
+                    accum[dstBase] += client.lastFrame[0];
+                    accum[dstBase + 1] += client.lastFrame[1];
+                }
+            }
+        }
+        return !underrun;
     }
 
     private android.media.AudioTrack createAudioTrack(int sampleRate, int channelMask, int bufferSizeInBytes) {
